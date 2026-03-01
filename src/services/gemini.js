@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { CSV_TOOL_DECLARATIONS } from './csvTools';
+import { YOUTUBE_TOOL_DECLARATIONS } from './youtubeTools';
 
 const genAI = new GoogleGenerativeAI(process.env.REACT_APP_GEMINI_API_KEY || '');
 
@@ -23,6 +24,17 @@ async function loadSystemPrompt() {
   return cachedPrompt;
 }
 
+function buildSystemInstruction(rawPrompt, userContext) {
+  let instruction = rawPrompt || '';
+  const firstName = userContext?.firstName?.trim();
+  const lastName = userContext?.lastName?.trim();
+  const fullName = [firstName, lastName].filter(Boolean).join(' ');
+  if (fullName) {
+    instruction = `The user you are talking to is named ${fullName}. Address them by their first name (${firstName || fullName}) in your first message and when it feels natural.\n\n` + instruction;
+  }
+  return instruction;
+}
+
 // Yields:
 //   { type: 'text', text }           — streaming text chunks
 //   { type: 'fullResponse', parts }  — when code was executed; replaces streamed text
@@ -33,8 +45,10 @@ async function loadSystemPrompt() {
 // useCodeExecution: pass true to use codeExecution tool (CSV/analysis),
 //                   false (default) to use googleSearch tool.
 // Note: Gemini does not support both tools simultaneously.
-export const streamChat = async function* (history, newMessage, imageParts = [], useCodeExecution = false) {
-  const systemInstruction = await loadSystemPrompt();
+// userContext: { firstName, lastName } for personalization.
+export const streamChat = async function* (history, newMessage, imageParts = [], useCodeExecution = false, userContext = null) {
+  const rawPrompt = await loadSystemPrompt();
+  const systemInstruction = buildSystemInstruction(rawPrompt, userContext);
   const tools = useCodeExecution ? [CODE_EXEC_TOOL] : [SEARCH_TOOL];
   const model = genAI.getGenerativeModel({
     model: MODEL,
@@ -128,8 +142,9 @@ export const streamChat = async function* (history, newMessage, imageParts = [],
 // executeFn(toolName, args) → plain JS object with the result
 // Returns the final text response from the model.
 
-export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeFn) => {
-  const systemInstruction = await loadSystemPrompt();
+export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeFn, userContext = null) => {
+  const rawPrompt = await loadSystemPrompt();
+  const systemInstruction = buildSystemInstruction(rawPrompt, userContext);
   const model = genAI.getGenerativeModel({
     model: MODEL,
     tools: [{ functionDeclarations: CSV_TOOL_DECLARATIONS }],
@@ -182,6 +197,73 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
     if (toolResult?._chartType) {
       charts.push(toolResult);
     }
+
+    response = (
+      await chat.sendMessage([
+        { functionResponse: { name, response: { result: toolResult } } },
+      ])
+    ).response;
+  }
+
+  return { text: response.text(), charts, toolCalls };
+};
+
+// ── Function-calling chat for YouTube / channel JSON tools ────────────────────
+// executeFn(toolName, args) → result; for generateImage the caller does the API call and returns image payload.
+export const chatWithYouTubeTools = async (
+  history,
+  newMessage,
+  channelVideos,
+  executeFn,
+  userContext = null
+) => {
+  const rawPrompt = await loadSystemPrompt();
+  const systemInstruction = buildSystemInstruction(rawPrompt, userContext);
+  const model = genAI.getGenerativeModel({
+    model: MODEL,
+    tools: [{ functionDeclarations: YOUTUBE_TOOL_DECLARATIONS }],
+  });
+
+  const baseHistory = history.map((m) => ({
+    role: m.role === 'user' ? 'user' : 'model',
+    parts: [{ text: m.content || '' }],
+  }));
+
+  const chatHistory = systemInstruction
+    ? [
+        {
+          role: 'user',
+          parts: [{ text: `Follow these instructions in every response:\n\n${systemInstruction}` }],
+        },
+        { role: 'model', parts: [{ text: "Got it! I'll follow those instructions." }] },
+        ...baseHistory,
+      ]
+    : baseHistory;
+
+  const chat = model.startChat({ history: chatHistory });
+
+  const fieldList = channelVideos?.length
+    ? Object.keys(channelVideos[0]).join(', ')
+    : '';
+  const msgWithContext = fieldList
+    ? `[Channel JSON fields: ${fieldList}]\n\n${newMessage}`
+    : newMessage;
+
+  let response = (await chat.sendMessage(msgWithContext)).response;
+
+  const charts = [];
+  const toolCalls = [];
+
+  for (let round = 0; round < 8; round++) {
+    const parts = response.candidates?.[0]?.content?.parts || [];
+    const funcCall = parts.find((p) => p.functionCall);
+    if (!funcCall) break;
+
+    const { name, args } = funcCall.functionCall;
+    const toolResult = await executeFn(name, args);
+    toolCalls.push({ name, args, result: toolResult });
+
+    if (toolResult?._chartType) charts.push(toolResult);
 
     response = (
       await chat.sendMessage([
